@@ -526,6 +526,12 @@ jobs:
                       embedded_mpv_platform: win32
                       embedded_mpv_arch: x64
                       embedded_mpv_build_runtime: false
+                    - os: windows
+                      runner: windows-11-arm
+                      arch: arm64
+                      embedded_mpv_platform: win32
+                      embedded_mpv_arch: arm64
+                      embedded_mpv_build_runtime: false
 
         steps: &electron-build-steps
             - name: Checkout code
@@ -636,7 +642,9 @@ jobs:
               if: matrix.os == 'windows'
               id: windows-embedded-mpv-runtime-pin
               shell: bash
-              run: node tools/embedded-mpv/windows-runtime-pin.mjs --github-output
+              env:
+                  IPTVNATOR_EMBEDDED_MPV_ARCH: ${{ matrix.embedded_mpv_arch }}
+              run: node tools/embedded-mpv/windows-runtime-pin.mjs --github-output --arch "${{ matrix.embedded_mpv_arch }}"
 
             - name: Resolve embedded MPV runtime cache key
               # TEMPORARY ARTIFACT TEST: remove `|| github.event_name == 'pull_request' || github.ref == 'refs/heads/master'`
@@ -697,7 +705,9 @@ jobs:
                   } else if (targetPlatform === 'win32') {
                     sourceHashFiles.push(
                       'tools/embedded-mpv/stage-windows-runtime-archive.mjs',
-                      'tools/embedded-mpv/windows-runtime-pin.json',
+                      targetArch === 'arm64'
+                        ? 'tools/embedded-mpv/windows-runtime-pin-arm64.json'
+                        : 'tools/embedded-mpv/windows-runtime-pin.json',
                       'tools/embedded-mpv/windows-runtime-pin.mjs'
                     );
                     const windowsRuntimeSha256 =
@@ -773,6 +783,7 @@ jobs:
               if: matrix.os == 'windows' && steps.embedded-mpv-runtime-cache.outputs.cache-hit != 'true'
               shell: bash
               env:
+                  IPTVNATOR_EMBEDDED_MPV_ARCH: ${{ matrix.embedded_mpv_arch }}
                   WINDOWS_RUNTIME_URL: ${{ steps.windows-embedded-mpv-runtime-pin.outputs.url }}
                   WINDOWS_RUNTIME_SHA256: ${{ steps.windows-embedded-mpv-runtime-pin.outputs.sha256 }}
               run: |
@@ -783,7 +794,7 @@ jobs:
                       exit 1
                   fi
 
-                  pnpm embedded-mpv:stage-runtime:windows-archive -- "${WINDOWS_RUNTIME_URL}" "${WINDOWS_RUNTIME_SHA256}"
+                  pnpm embedded-mpv:stage-runtime:windows-archive -- "${WINDOWS_RUNTIME_URL}" "${WINDOWS_RUNTIME_SHA256}" "${{ matrix.embedded_mpv_arch }}"
 
             - name: Build backend
               env:

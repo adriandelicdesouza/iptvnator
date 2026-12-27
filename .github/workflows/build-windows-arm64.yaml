@@ -1,0 +1,249 @@
+name: Build Windows ARM64 Installer
+
+on:
+    push:
+        branches:
+            - feat/windows-arm64
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: build-windows-arm64-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    build-windows-arm64:
+        name: Build Windows ARM64 (NSIS)
+        runs-on: windows-11-arm
+        timeout-minutes: 60
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v7
+
+            - name: Install pnpm
+              uses: pnpm/action-setup@v6.1.1
+
+            - name: Setup Node.js
+              uses: actions/setup-node@v7.2.0
+              with:
+                  node-version-file: '.nvmrc'
+                  cache: 'pnpm'
+
+            - name: Runner diagnostics
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  node -p "'Node ' + process.version + ' on ' + process.platform + '-' + process.arch"
+                  pnpm --version
+                  command -v 7z || true
+                  tar --version || true
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Inject TMDB API key
+              env:
+                  TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+              run: node tools/tmdb/inject-tmdb-key.mjs
+
+            - name: Inject build commit
+              env:
+                  BUILD_COMMIT: ${{ github.sha }}
+              run: node tools/build/inject-build-commit.mjs
+
+            - name: Build frontend
+              run: pnpm nx build web --skip-nx-cache
+
+            - name: Resolve pinned Windows ARM64 Embedded MPV runtime
+              id: windows-embedded-mpv-runtime-pin
+              shell: bash
+              env:
+                  IPTVNATOR_EMBEDDED_MPV_ARCH: arm64
+              run: node tools/embedded-mpv/windows-runtime-pin.mjs --github-output --arch arm64
+
+            - name: Stage Windows ARM64 Embedded MPV runtime archive
+              shell: bash
+              env:
+                  IPTVNATOR_EMBEDDED_MPV_ARCH: arm64
+                  WINDOWS_RUNTIME_URL: ${{ steps.windows-embedded-mpv-runtime-pin.outputs.url }}
+                  WINDOWS_RUNTIME_SHA256: ${{ steps.windows-embedded-mpv-runtime-pin.outputs.sha256 }}
+              run: |
+                  set -euo pipefail
+                  pnpm embedded-mpv:stage-runtime:windows-archive -- "${WINDOWS_RUNTIME_URL}" "${WINDOWS_RUNTIME_SHA256}" arm64
+
+            - name: Build backend (with native ARM64 Embedded MPV)
+              env:
+                  IPTVNATOR_EMBEDDED_MPV_PLATFORM: win32
+                  IPTVNATOR_EMBEDDED_MPV_ARCH: arm64
+                  IPTVNATOR_REQUIRE_EMBEDDED_MPV: '1'
+              run: pnpm run build:backend
+
+            - name: Verify embedded MPV build output
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  find apps/electron-backend/native/build/Release -maxdepth 3 -type f | sort
+                  find dist/apps/electron-backend/native -maxdepth 3 -type f | sort
+
+                  test -f apps/electron-backend/native/build/Release/embedded_mpv.node
+                  test -f dist/apps/electron-backend/native/embedded_mpv.node
+                  test -f dist/apps/electron-backend/native/embedded-mpv-runtime.json
+                  test -f dist/apps/electron-backend/native/iptvnator_mpv_helper.exe
+                  test -f dist/apps/electron-backend/native/embedded_mpv_frame_reader.node
+                  test -f dist/apps/electron-backend/native/lib/mpv-2.dll || test -f dist/apps/electron-backend/native/lib/libmpv-2.dll || test -f dist/apps/electron-backend/native/lib/mpv.dll || test -f dist/apps/electron-backend/native/lib/libmpv.dll
+                  find dist/apps/electron-backend/native -maxdepth 1 \( -name 'mpv-2.dll' -o -name 'libmpv-2.dll' -o -name 'mpv.dll' -o -name 'libmpv.dll' \) -print -quit | grep -q .
+
+            - name: Override Windows arch in electron-builder.json
+              run: |
+                  node -e "
+                    const fs = require('fs');
+                    const pkg = JSON.parse(fs.readFileSync('electron-builder.json', 'utf8'));
+                    const targets = Array.isArray(pkg.win?.target) ? pkg.win.target : [];
+                    for (const target of targets) {
+                      if (target && typeof target === 'object') {
+                        target.arch = ['arm64'];
+                      }
+                    }
+                    fs.writeFileSync('electron-builder.json', JSON.stringify(pkg, null, 4) + '\n');
+                  "
+
+            - name: Cache verified Electron distribution (win32-arm64)
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  node tools/testing/electron/cache-electron-release.mjs win32 arm64
+
+                  node --input-type=commonjs <<'NODE'
+                  const fs = require('node:fs');
+                  const path = 'electron-builder.json';
+                  const config = JSON.parse(fs.readFileSync(path, 'utf8'));
+                  config.electronDownload = {
+                      force: false,
+                      checksums: require('electron/checksums.json'),
+                  };
+                  fs.writeFileSync(path, JSON.stringify(config, null, 4) + '\n');
+                  NODE
+
+            - name: Make Electron app (Windows ARM64)
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  IPTVNATOR_EMBEDDED_MPV_PLATFORM: win32
+                  IPTVNATOR_EMBEDDED_MPV_ARCH: arm64
+                  IPTVNATOR_REQUIRE_EMBEDDED_MPV: '1'
+              run: pnpm run make:app -- --publishPolicy=never
+
+            - name: Verify packaged layout and native ARM64 PE headers
+              shell: bash
+              env:
+                  IPTVNATOR_REQUIRE_EMBEDDED_MPV: '1'
+              run: |
+                  set -euo pipefail
+                  pnpm run verify:package-layout -- windows arm64
+
+                  ls -la dist/executables
+
+                  node - <<'NODE'
+                  const fs = require('node:fs');
+                  const path = require('node:path');
+
+                  function readPeMachine(filePath) {
+                      const buf = fs.readFileSync(filePath);
+                      if (buf.toString('ascii', 0, 2) !== 'MZ') {
+                          throw new Error(`Not a PE binary: ${filePath}`);
+                      }
+                      const peOffset = buf.readUInt32LE(0x3c);
+                      if (buf.toString('ascii', peOffset, peOffset + 4) !== 'PE\0\0') {
+                          throw new Error(`Missing PE signature: ${filePath}`);
+                      }
+                      return buf.readUInt16LE(peOffset + 4);
+                  }
+
+                  const unpackedRoot = fs
+                      .readdirSync('dist/executables', { withFileTypes: true })
+                      .filter((e) => e.isDirectory() && e.name.startsWith('win') && e.name.endsWith('-unpacked'))
+                      .map((e) => path.join('dist/executables', e.name))[0];
+
+                  if (!unpackedRoot) {
+                      throw new Error('Could not find unpacked Windows directory in dist/executables');
+                  }
+
+                  const binariesToCheck = [
+                      path.join(unpackedRoot, 'IPTVnator.exe'),
+                      path.join(unpackedRoot, 'resources', 'app.asar.unpacked', 'electron-backend', 'native', 'embedded_mpv.node'),
+                      path.join(unpackedRoot, 'resources', 'app.asar.unpacked', 'electron-backend', 'native', 'embedded_mpv_frame_reader.node'),
+                      path.join(unpackedRoot, 'resources', 'app.asar.unpacked', 'electron-backend', 'native', 'iptvnator_mpv_helper.exe'),
+                      path.join(unpackedRoot, 'resources', 'app.asar.unpacked', 'electron-backend', 'native', 'libmpv-2.dll'),
+                  ];
+
+                  // Also locate better_sqlite3.node anywhere under app.asar.unpacked
+                  function findFiles(dir, filename, results = []) {
+                      if (!fs.existsSync(dir)) return results;
+                      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                          const full = path.join(dir, entry.name);
+                          if (entry.isDirectory()) findFiles(full, filename, results);
+                          else if (entry.name === filename) results.push(full);
+                      }
+                      return results;
+                  }
+                  const sqliteBinaries = findFiles(
+                      path.join(unpackedRoot, 'resources', 'app.asar.unpacked'),
+                      'better_sqlite3.node'
+                  );
+                  if (sqliteBinaries.length === 0) {
+                      throw new Error('Could not find better_sqlite3.node in app.asar.unpacked');
+                  }
+                  binariesToCheck.push(...sqliteBinaries);
+
+                  for (const binPath of binariesToCheck) {
+                      const machine = readPeMachine(binPath);
+                      const hex = `0x${machine.toString(16)}`;
+                      console.log(`PE machine for ${binPath}: ${hex}`);
+                      if (machine !== 0xaa64) {
+                          throw new Error(`Expected ARM64 (0xaa64) for ${binPath}, got ${hex}`);
+                      }
+                  }
+                  console.log('All packaged binaries verified as native ARM64 (0xaa64)!');
+                  NODE
+
+            - name: Upload Windows ARM64 installer artifact
+              uses: actions/upload-artifact@v4
+              with:
+                  name: iptvnator-windows-arm64
+                  path: |
+                      dist/executables/*windows-arm64-setup.exe
+                      dist/executables/*windows-arm64-setup.exe.blockmap
+                      dist/executables/latest.yml
+                  retention-days: 30
+
+            - name: Publish GitHub Release on fork
+              if: github.repository != '4gray/iptvnator'
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  VERSION="$(node -p "require('./package.json').version")"
+                  TAG="v${VERSION}-win-arm64"
+                  TITLE="IPTVnator v${VERSION} (Windows ARM64)"
+                  NOTES="Native Windows ARM64 (Surface / Snapdragon) build of IPTVnator v${VERSION} built from commit ${GITHUB_SHA} with native ARM64 Electron, better-sqlite3, and embedded libmpv."
+
+                  ASSETS=(dist/executables/*windows-arm64-setup.exe)
+                  if ls dist/executables/*windows-arm64-setup.exe.blockmap >/dev/null 2>&1; then
+                      ASSETS+=(dist/executables/*windows-arm64-setup.exe.blockmap)
+                  fi
+
+                  if gh release view "${TAG}" >/dev/null 2>&1; then
+                      gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+                      gh release edit "${TAG}" --title "${TITLE}" --notes "${NOTES}"
+                  else
+                      gh release create "${TAG}" "${ASSETS[@]}" \
+                          --target "${GITHUB_SHA}" \
+                          --title "${TITLE}" \
+                          --notes "${NOTES}"
+                  fi

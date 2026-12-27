@@ -6,21 +6,26 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { readWindowsRuntimePin } from './windows-runtime-pin.mjs';
+import {
+    normalizeWindowsRuntimeArch,
+    readWindowsRuntimePin,
+} from './windows-runtime-pin.mjs';
 
 const rawArgs = process.argv.slice(2);
 const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
-const [archiveSource, rawExpectedSha256] = args;
+const [archiveSource, rawExpectedSha256, rawArch] = args;
 const workspaceRoot = process.cwd();
-const windowsArch = 'x64';
+const windowsArch = normalizeWindowsRuntimeArch(
+    rawArch || process.env.IPTVNATOR_EMBEDDED_MPV_ARCH || 'x64'
+);
 
 if (!archiveSource || !rawExpectedSha256) {
     console.error(
         [
-            'Usage: node tools/embedded-mpv/stage-windows-runtime-archive.mjs <archive-url-or-path> <sha256>',
+            'Usage: node tools/embedded-mpv/stage-windows-runtime-archive.mjs <archive-url-or-path> <sha256> [x64|arm64]',
             '',
             'Downloads or reads a checksum-pinned, upstream-labelled LGPL Windows libmpv runtime archive,',
-            'extracts it, and stages it as vendor/embedded-mpv/win32-x64.',
+            'extracts it, and stages it as vendor/embedded-mpv/win32-<arch>.',
             '',
             'The archive must contain a prefix with:',
             '- include/mpv/client.h',
@@ -192,7 +197,7 @@ function copyFile(sourcePath, destinationPath) {
 function writeGeneratedManifest(destinationPath, archiveSha256) {
     let checkedInPin = null;
     try {
-        const candidate = readWindowsRuntimePin();
+        const candidate = readWindowsRuntimePin(undefined, windowsArch);
         if (
             candidate.asset.url === archiveSource &&
             candidate.asset.sha256 === archiveSha256

@@ -17,6 +17,7 @@ const workspaceRoot = process.cwd();
 const validTargets = new Set([
     'darwin-arm64',
     'darwin-x64',
+    'win32-arm64',
     'win32-x64',
     'linux-x64',
 ]);
@@ -29,6 +30,7 @@ if (!validTargets.has(`${platform}-${arch}`) || !sourcePrefix) {
             'Supported targets:',
             '- darwin arm64',
             '- darwin x64',
+            '- win32 arm64',
             '- win32 x64',
             '- linux x64',
             '',
