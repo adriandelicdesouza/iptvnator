@@ -181,22 +181,27 @@ jobs:
                       path.join(unpackedRoot, 'resources', 'app.asar.unpacked', 'electron-backend', 'native', 'libmpv-2.dll'),
                   ];
 
-                  // Also locate better_sqlite3.node anywhere under app.asar.unpacked
-                  function findFiles(dir, filename, results = []) {
+                  // Also locate better-sqlite3's native ARM64 addon (v13+ ships prebuilds/win32-arm64.node, older builds emit better_sqlite3.node)
+                  function findFiles(dir, predicate, results = []) {
                       if (!fs.existsSync(dir)) return results;
                       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
                           const full = path.join(dir, entry.name);
-                          if (entry.isDirectory()) findFiles(full, filename, results);
-                          else if (entry.name === filename) results.push(full);
+                          if (entry.isDirectory()) findFiles(full, predicate, results);
+                          else if (predicate(full, entry.name)) results.push(full);
                       }
                       return results;
                   }
+                  const unpackedDir = path.join(unpackedRoot, 'resources', 'app.asar.unpacked');
                   const sqliteBinaries = findFiles(
-                      path.join(unpackedRoot, 'resources', 'app.asar.unpacked'),
-                      'better_sqlite3.node'
+                      unpackedDir,
+                      (full, name) =>
+                          full.includes('better-sqlite3') &&
+                          (name === 'win32-arm64.node' || name === 'better_sqlite3.node')
                   );
                   if (sqliteBinaries.length === 0) {
-                      throw new Error('Could not find better_sqlite3.node in app.asar.unpacked');
+                      const allNodes = findFiles(unpackedDir, (_f, name) => name.endsWith('.node'));
+                      console.error('All .node files found in app.asar.unpacked:', allNodes);
+                      throw new Error('Could not find better-sqlite3 ARM64 native addon in app.asar.unpacked');
                   }
                   binariesToCheck.push(...sqliteBinaries);
 
